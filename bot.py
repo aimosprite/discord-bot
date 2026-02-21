@@ -339,6 +339,26 @@ def init_db():
         END;
     """)
 
+    # Backfill empty channel_id using other messages from the same channel
+    patched = c.execute("""
+        UPDATE messages SET channel_id = (
+            SELECT m2.channel_id FROM messages m2
+            WHERE m2.channel_name = messages.channel_name
+              AND m2.guild_id = messages.guild_id
+              AND m2.channel_id != ''
+            LIMIT 1
+        )
+        WHERE channel_id = ''
+          AND EXISTS (
+            SELECT 1 FROM messages m2
+            WHERE m2.channel_name = messages.channel_name
+              AND m2.guild_id = messages.guild_id
+              AND m2.channel_id != ''
+        )
+    """).rowcount
+    if patched:
+        log.info(f"Patched channel_id on {patched} older messages")
+
     msg_count = c.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
     if msg_count > 0:
         fts_count = c.execute(
@@ -356,13 +376,15 @@ def init_db():
 def store_message(msg_id: str, guild_id: str, channel_id: str,
                   channel_name: str, author: str, content: str,
                   timestamp: str):
-    """Persist a single message (no-op on duplicate)."""
+    """Persist a single message; backfill channel_id on existing rows if empty."""
     conn = _get_db()
     try:
         conn.execute(
-            "INSERT OR IGNORE INTO messages "
+            "INSERT INTO messages "
             "(id, guild_id, channel_id, channel_name, author, content, timestamp) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET channel_id = excluded.channel_id "
+            "WHERE messages.channel_id = ''",
             (msg_id, guild_id, channel_id, channel_name, author, content, timestamp),
         )
         conn.commit()
@@ -371,13 +393,15 @@ def store_message(msg_id: str, guild_id: str, channel_id: str,
 
 
 def store_messages_batch(rows: list[tuple]):
-    """Bulk-insert messages (skips duplicates)."""
+    """Bulk-insert messages; backfill channel_id on existing rows if empty."""
     conn = _get_db()
     try:
         conn.executemany(
-            "INSERT OR IGNORE INTO messages "
+            "INSERT INTO messages "
             "(id, guild_id, channel_id, channel_name, author, content, timestamp) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)", rows
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET channel_id = excluded.channel_id "
+            "WHERE messages.channel_id = ''", rows
         )
         conn.commit()
     finally:
@@ -688,7 +712,7 @@ async def cmd_query(ctx: commands.Context, *, question: str = ""):
         return
 
     thread = await get_or_create_thread(ctx, question[:100])
-    await thread.send("🤔 Searching project history...")
+    await thread.send("🤔 Searching...")
     try:
         guild_id = str(ctx.guild.id)
 
@@ -709,27 +733,24 @@ async def cmd_query(ctx: commands.Context, *, question: str = ""):
             b for b in [relevant_block, recent_block, summary_block] if b
         )
 
-        if not context.strip():
-            await thread.send(
-                "No project history found yet. The bot captures messages "
-                "automatically — check back after some activity, or run "
-                "`!today` to generate the first summary."
-            )
-            return
+        context_section = ""
+        if context.strip():
+            context_section = f"""Below is project context from the team's Discord server. Use it when the question is about the project.
+When referencing specific messages, include the hyperlink (provided as <https://discord.com/channels/...>).
 
-        prompt = f"""You are a knowledgeable assistant for a project team's Discord server. You have access to three sources of context:
+{context}"""
 
-1. Messages that matched the user's query (most relevant)
-2. Recent server activity (last 7 days of raw messages)
-3. Daily progress summaries (high-level project history)
+        prompt = f"""You are a knowledgeable assistant for a project team's Discord server. You have access to:
 
-Use ALL available context to answer the question accurately and concisely.
-If the answer isn't fully covered, say what you can determine and note any gaps.
-When referencing specific messages, always include the message hyperlink (provided in the context as <https://discord.com/channels/...>).
+1. Project context — messages and daily summaries from the team's Discord (provided below if relevant results were found).
+2. Web search — you MUST use this tool for any question requiring current, real-time, or external information. Do not say "I would need to search" — actually perform the search.
+
+If the question is about current events, people, facts, or anything not covered by the project context, use web search immediately.
+If no project context is provided below, rely on web search and your general knowledge.
 
 {FORMATTING_RULES}
 
-{context}
+{context_section}
 
 Question: {question}
 
