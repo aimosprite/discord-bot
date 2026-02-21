@@ -68,13 +68,37 @@ claude = Anthropic(api_key=ANTHROPIC_API_KEY)
 # Helpers
 # ---------------------------------------------------------------------------
 
+FORMATTING_RULES = """\
+Formatting:
+- Write in clean, flowing prose. Do not insert line breaks in the middle of a sentence or paragraph.
+- Keep punctuation attached to the preceding word (no space before periods, commas, etc.).
+- Use Discord markdown: **bold** for emphasis, bullet points with `-`.
+- Do not isolate bold/emphasized phrases on their own line when they are part of a sentence.
+- Use at most one blank line between sections."""
+
+
+def _clean_formatting(text: str) -> str:
+    """Clean up common formatting artifacts from Claude responses."""
+    text = "\n".join(line.rstrip() for line in text.splitlines())
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    text = re.sub(r" +([.,;:!?])", r"\1", text)
+    text = re.sub(
+        r"\n+(\*{1,3}[^*\n]+\*{1,3})\n+([.,;:!?])",
+        r" \1\2",
+        text,
+    )
+    return text.strip()
+
+
 def _extract_text(response) -> str:
     """Extract text from a Claude response that may contain tool-use blocks."""
     parts = []
     for block in response.content:
         if hasattr(block, "text"):
-            parts.append(block.text)
-    return "\n\n".join(parts) if parts else ""
+            chunk = block.text.strip()
+            if chunk:
+                parts.append(chunk)
+    return _clean_formatting("\n\n".join(parts)) if parts else ""
 
 
 def truncate_text(text: str, max_chars: int) -> str:
@@ -178,6 +202,8 @@ Rules:
 - When referencing a specific message or conversation, always include its hyperlink (provided in the context as <https://discord.com/channels/...>).
 - Do NOT include a "Key Open Questions" or "Unresolved" section.
 - Keep the entire summary under 400 words.
+
+{FORMATTING_RULES}
 
 Here are today's messages:
 
@@ -701,6 +727,8 @@ Use ALL available context to answer the question accurately and concisely.
 If the answer isn't fully covered, say what you can determine and note any gaps.
 When referencing specific messages, always include the message hyperlink (provided in the context as <https://discord.com/channels/...>).
 
+{FORMATTING_RULES}
+
 {context}
 
 Question: {question}
@@ -756,6 +784,8 @@ async def cmd_summary(ctx: commands.Context):
 
 Keep it concise and factual. Use only information from the provided context.
 When referencing specific messages or conversations, always include the message hyperlink (provided in the context as <https://discord.com/channels/...>).
+
+{FORMATTING_RULES}
 
 {context}
 
