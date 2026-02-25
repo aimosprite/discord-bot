@@ -742,9 +742,16 @@ async def run_webhook_server():
         """Health check for Railway — returns 200 so the service is considered up."""
         return web.Response(status=200, text="OK")
 
+    async def handle_root_post(request: web.Request) -> web.Response:
+        """If webhook is sent to root by mistake, guide user to correct URL."""
+        return web.Response(
+            status=200,
+            text="Webhook received at root. Configure GitHub webhook URL to: /webhook/github",
+        )
+
     async def handle_github_webhook(request: web.Request) -> web.Response:
         if request.method != "POST":
-            return web.Response(status=405)
+            return web.Response(status=200, text="Webhook endpoint — GitHub sends POST requests here.")
 
         body = await request.read()
         sig_header = request.headers.get("X-Hub-Signature-256", "")
@@ -773,7 +780,9 @@ async def run_webhook_server():
 
     app = web.Application()
     app.router.add_get("/", handle_health)
+    app.router.add_post("/", handle_root_post)
     app.router.add_get("/health", handle_health)
+    app.router.add_get("/webhook/github", handle_github_webhook)
     app.router.add_post("/webhook/github", handle_github_webhook)
     runner = web.AppRunner(app)
     await runner.setup()
