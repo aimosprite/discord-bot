@@ -10,6 +10,10 @@ Usage:
   3. python bot.py
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
 import sqlite3
@@ -18,6 +22,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+import aiohttp
 import discord
 from discord.ext import commands, tasks
 from anthropic import Anthropic
@@ -44,6 +49,17 @@ DB_PATH = os.getenv("DB_PATH", "messages.db")
 BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", "30"))
 WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search"}
 
+# GitHub repo integration (optional)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+GITHUB_REPO = os.getenv("GITHUB_REPO", "")  # owner/repo
+GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
+REPO_CONTEXT_FILES = [
+    f.strip()
+    for f in os.getenv("REPO_CONTEXT_FILES", "README.md,bot.py,requirements.txt").split(",")
+    if f.strip()
+]
+REPO_CONTEXT_MAX_CHARS = int(os.getenv("REPO_CONTEXT_MAX_CHARS", "40000"))
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
@@ -69,16 +85,19 @@ claude = Anthropic(api_key=ANTHROPIC_API_KEY)
 # ---------------------------------------------------------------------------
 
 FORMATTING_RULES = """\
-Formatting:
-- Write in clean, flowing prose. Do not insert line breaks in the middle of a sentence or paragraph.
-- Keep punctuation attached to the preceding word (no space before periods, commas, etc.).
-- Use Discord markdown: **bold** for emphasis, bullet points with `-`.
-- Do not isolate bold/emphasized phrases on their own line when they are part of a sentence.
-- Use at most one blank line between sections."""
+Formatting (CRITICAL - follow exactly):
+- Write in clean, flowing prose. No line breaks in the middle of sentences.
+- Punctuation must be attached to the preceding word: "word." not "word ."
+- Use at most ONE blank line between sections. Never use 3+ consecutive newlines.
+- Use Discord markdown: **bold** for emphasis, `-` for bullet points.
+- Do not put bold phrases on their own line when part of a sentence.
+- No trailing spaces. No double spaces between words."""
 
 
 def _clean_formatting(text: str) -> str:
     """Clean up common formatting artifacts from Claude responses."""
+    if not text:
+        return ""
     text = "\n".join(line.rstrip() for line in text.splitlines())
     text = re.sub(r"\n{3,}", "\n\n", text)
     text = re.sub(r" +([.,;:!?])", r"\1", text)
@@ -87,6 +106,33 @@ def _clean_formatting(text: str) -> str:
         r" \1\2",
         text,
     )
+    return text.strip()
+
+
+def clean_discord_output(text: str) -> str:
+    """Aggressive cleanup for all text sent to Discord. Run before split_and_send."""
+    if not text:
+        return ""
+    # Strip each line and remove trailing spaces
+    lines = [line.rstrip() for line in text.splitlines()]
+    # Collapse 3+ newlines to 2
+    text = "\n".join(lines)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    # Fix space before punctuation (common LLM mistake)
+    text = re.sub(r" +([.,;:!?])", r"\1", text)
+    # Fix space after opening paren/bracket
+    text = re.sub(r"([(\[])\s+", r"\1", text)
+    # Fix space before closing paren/bracket
+    text = re.sub(r"\s+([)\]])", r"\1", text)
+    # Collapse multiple spaces to single
+    text = re.sub(r" {2,}", " ", text)
+    # Fix bold on own line before punctuation: "\n**foo**\n." -> " **foo**."
+    text = re.sub(
+        r"\n+(\*{1,3}[^*\n]+\*{1,3})\s*\n+\s*([.,;:!?])",
+        r" \1\2",
+        text,
+    )
+    # Remove leading/trailing whitespace from whole text
     return text.strip()
 
 
@@ -190,8 +236,13 @@ async def collect_all_messages(
     return channel_messages
 
 
-def build_prompt(channel_messages: dict[str, str], date_str: str) -> str:
+def build_prompt(
+    channel_messages: dict[str, str],
+    date_str: str,
+    repo_context: str = "",
+) -> str:
     """Build the Claude prompt from collected messages."""
+    repo_section = f"\n\n=== REPOSITORY CODEBASE (for context) ===\n{repo_context}" if repo_context else ""
     prompt = f"""You summarize daily progress for a Discord server on {date_str}.
 
 Rules:
@@ -210,14 +261,19 @@ Here are today's messages:
 """
     for ch_name, msgs in channel_messages.items():
         prompt += f"=== #{ch_name} ===\n{msgs}\n\n"
-
+    if repo_section:
+        prompt += repo_section + "\n\n"
     prompt += "Write the daily progress summary now."
     return prompt
 
 
-def generate_summary(channel_messages: dict[str, str], date_str: str) -> str:
+def generate_summary(
+    channel_messages: dict[str, str],
+    date_str: str,
+    repo_context: str = "",
+) -> str:
     """Call Claude to generate a summary."""
-    prompt = build_prompt(channel_messages, date_str)
+    prompt = build_prompt(channel_messages, date_str, repo_context)
 
     log.info(f"Sending {len(prompt)} chars to Claude ({CLAUDE_MODEL})...")
 
@@ -248,6 +304,7 @@ async def get_or_create_thread(ctx: commands.Context, name: str) -> discord.abc.
 
 async def split_and_send(target: discord.abc.Messageable, content: str):
     """Send a message, splitting if it exceeds Discord's 2000 char limit."""
+    content = clean_discord_output(content)
     if len(content) <= 2000:
         await target.send(content)
         return
@@ -541,6 +598,73 @@ async def backfill_messages(guild: discord.Guild):
 
 
 # ---------------------------------------------------------------------------
+# GitHub repo context (fetches from API when configured)
+# ---------------------------------------------------------------------------
+
+_repo_context_cache: dict[str, str] = {}  # path -> content
+_repo_context_fetched_at: Optional[datetime] = None
+REPO_CACHE_TTL_MINUTES = 5
+
+
+async def fetch_repo_context() -> str:
+    """Fetch key repo files from GitHub API. Returns empty string if not configured."""
+    if not GITHUB_TOKEN or not GITHUB_REPO:
+        return ""
+
+    global _repo_context_cache, _repo_context_fetched_at
+    now = datetime.now(timezone.utc)
+    if _repo_context_fetched_at and (now - _repo_context_fetched_at).total_seconds() < REPO_CACHE_TTL_MINUTES * 60:
+        # Use cache
+        if _repo_context_cache:
+            parts = [f"=== {path} ===\n{content}" for path, content in _repo_context_cache.items()]
+            return "\n\n".join(parts)
+        return ""
+
+    owner, repo = GITHUB_REPO.split("/", 1) if "/" in GITHUB_REPO else ("", "")
+    if not owner or not repo:
+        return ""
+
+    headers = {
+        "Accept": "application/vnd.github.v3+json",
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+    }
+    parts = []
+    total_chars = 0
+
+    for rel_path in REPO_CONTEXT_FILES:
+        if total_chars >= REPO_CONTEXT_MAX_CHARS:
+            break
+        url = f"https://api.github.com/repos/{owner}/{repo}/contents/{rel_path}"
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json()
+            if isinstance(data, dict) and data.get("type") == "file":
+                content_b64 = data.get("content", "")
+                if content_b64:
+                    content = base64.b64decode(content_b64).decode("utf-8", errors="replace")
+                    if len(content) > 15000:
+                        content = content[:15000] + "\n... (truncated)"
+                    parts.append(f"=== {rel_path} ===\n{content}")
+                    total_chars += len(content)
+                    _repo_context_cache[rel_path] = content
+        except Exception as e:
+            log.warning(f"Could not fetch {rel_path} from GitHub: {e}")
+
+    _repo_context_fetched_at = now
+    return "\n\n".join(parts) if parts else ""
+
+
+def invalidate_repo_cache():
+    """Call when webhook receives a push — forces fresh fetch on next request."""
+    global _repo_context_cache, _repo_context_fetched_at
+    _repo_context_cache.clear()
+    _repo_context_fetched_at = None
+
+
+# ---------------------------------------------------------------------------
 # Project context — reads all past summaries from the summary channel
 # ---------------------------------------------------------------------------
 
@@ -586,8 +710,9 @@ async def run_summary(guild: discord.Guild, target_date: Optional[datetime] = No
     )
     log.info(f"Collected ~{total_msgs} messages across {len(channel_messages)} channels")
 
-    # Generate summary
-    summary = generate_summary(channel_messages, date_str)
+    # Generate summary (include repo context if configured)
+    repo_context = await fetch_repo_context()
+    summary = generate_summary(channel_messages, date_str, repo_context)
 
     # Post it
     target_channel = find_summary_channel(guild)
@@ -603,6 +728,54 @@ async def run_summary(guild: discord.Guild, target_date: Optional[datetime] = No
     await split_and_send(target_channel, header + summary)
     log.info(f"Summary posted to #{target_channel.name}")
     return summary
+
+
+# ---------------------------------------------------------------------------
+# GitHub webhook server (runs alongside bot when GITHUB_WEBHOOK_SECRET is set)
+# ---------------------------------------------------------------------------
+
+async def run_webhook_server():
+    """Start HTTP server for GitHub webhooks. Binds to PORT for Railway."""
+    from aiohttp import web
+
+    async def handle_github_webhook(request: web.Request) -> web.Response:
+        if request.method != "POST":
+            return web.Response(status=405)
+
+        body = await request.read()
+        sig_header = request.headers.get("X-Hub-Signature-256", "")
+        if not sig_header or not GITHUB_WEBHOOK_SECRET:
+            return web.Response(status=403, text="Missing signature or secret")
+
+        expected = "sha256=" + hmac.new(
+            GITHUB_WEBHOOK_SECRET.encode(),
+            body,
+            hashlib.sha256,
+        ).hexdigest()
+        if not hmac.compare_digest(expected, sig_header):
+            return web.Response(status=403, text="Invalid signature")
+
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError:
+            return web.Response(status=400, text="Invalid JSON")
+
+        event = request.headers.get("X-GitHub-Event", "")
+        if event == "push":
+            invalidate_repo_cache()
+            log.info("GitHub push received — repo cache invalidated")
+
+        return web.Response(status=200, text="OK")
+
+    app = web.Application()
+    app.router.add_post("/webhook/github", handle_github_webhook)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.getenv("PORT", "8080"))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    log.info(f"Webhook server listening on port {port}")
+    await asyncio.Event().wait()  # Keep task alive
 
 
 # ---------------------------------------------------------------------------
@@ -654,6 +827,9 @@ async def on_ready():
             bot.loop.create_task(backfill_messages(guild))
     if not daily_summary_loop.is_running():
         daily_summary_loop.start()
+
+    if GITHUB_WEBHOOK_SECRET:
+        bot.loop.create_task(run_webhook_server())
 
 
 @bot.event
@@ -729,24 +905,30 @@ async def cmd_query(ctx: commands.Context, *, question: str = ""):
             if summaries else ""
         )
 
+        repo_block = await fetch_repo_context()
+        repo_section = f"=== REPOSITORY CODEBASE ===\n{repo_block}" if repo_block else ""
+
         context = "\n\n".join(
-            b for b in [relevant_block, recent_block, summary_block] if b
+            b for b in [relevant_block, recent_block, summary_block, repo_section] if b
         )
 
         context_section = ""
         if context.strip():
-            context_section = f"""Below is project context from the team's Discord server. Use it when the question is about the project.
+            context_section = f"""Below is project context from the team's Discord server and repository. Use it when the question is about the project.
 When referencing specific messages, include the hyperlink (provided as <https://discord.com/channels/...>).
 
 {context}"""
 
+        repo_line = "2. Repository codebase — key files from the project repo (provided below).\n3. " if repo_block else "2. "
         prompt = f"""You are a knowledgeable assistant for a project team's Discord server. You have access to:
 
 1. Project context — messages and daily summaries from the team's Discord (provided below if relevant results were found).
-2. Web search — you MUST use this tool for any question requiring current, real-time, or external information. Do not say "I would need to search" — actually perform the search.
+{repo_line}Web search — you MUST use this tool for any question requiring current, real-time, or external information. Do not say "I would need to search" — actually perform the search.
 
 If the question is about current events, people, facts, or anything not covered by the project context, use web search immediately.
 If no project context is provided below, rely on web search and your general knowledge.
+
+If a question has multiple parts—some answerable from project context and some requiring external facts—use BOTH sources. For example: if asked what models were discussed and their release dates, first use project context to identify the models, then use web search to find their release dates.
 
 {FORMATTING_RULES}
 
@@ -782,11 +964,14 @@ async def cmd_summary(ctx: commands.Context):
         recent_block = _format_db_messages(
             recent, "RECENT SERVER ACTIVITY (last 14 days)")
 
+        repo_block = await fetch_repo_context()
         context = ""
         if summaries:
             context += f"=== DAILY PROGRESS SUMMARIES ===\n{summaries}\n\n"
         if recent_block:
             context += recent_block
+        if repo_block:
+            context += f"\n=== REPOSITORY CODEBASE ===\n{repo_block}"
 
         if not context.strip():
             await thread.send(
