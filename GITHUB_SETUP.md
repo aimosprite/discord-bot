@@ -63,6 +63,7 @@ Redeploy your bot on Railway so it picks up the new environment variables. The w
 
 ## Troubleshooting
 
-- **Webhook returns 404**: Ensure your Railway URL is correct and the bot has redeployed. The webhook endpoint is `/webhook/github`.
+- **502 "Application failed to respond"**: The webhook server now starts immediately when the process boots (before Discord connects). If you still see 502, add `PORT=8080` explicitly in Railway Variables and redeploy. Also verify the domain is set to route to port 8080.
+- **Webhook returns 404**: Ensure your Railway URL is correct and the bot has redeployed. The webhook endpoint is `/webhook/github`. You can test the root URL: `https://your-app.up.railway.app/` should return "OK".
 - **Webhook returns 403**: The `GITHUB_WEBHOOK_SECRET` in Railway must exactly match the secret in the GitHub webhook settings.
 - **No repo context in answers**: Check that `GITHUB_TOKEN` and `GITHUB_REPO` are set. For private repos, the token needs `repo` scope.

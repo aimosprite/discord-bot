@@ -738,6 +738,10 @@ async def run_webhook_server():
     """Start HTTP server for GitHub webhooks. Binds to PORT for Railway."""
     from aiohttp import web
 
+    async def handle_health(request: web.Request) -> web.Response:
+        """Health check for Railway — returns 200 so the service is considered up."""
+        return web.Response(status=200, text="OK")
+
     async def handle_github_webhook(request: web.Request) -> web.Response:
         if request.method != "POST":
             return web.Response(status=405)
@@ -768,6 +772,8 @@ async def run_webhook_server():
         return web.Response(status=200, text="OK")
 
     app = web.Application()
+    app.router.add_get("/", handle_health)
+    app.router.add_get("/health", handle_health)
     app.router.add_post("/webhook/github", handle_github_webhook)
     runner = web.AppRunner(app)
     await runner.setup()
@@ -828,8 +834,7 @@ async def on_ready():
     if not daily_summary_loop.is_running():
         daily_summary_loop.start()
 
-    if GITHUB_WEBHOOK_SECRET:
-        bot.loop.create_task(run_webhook_server())
+    # Webhook server is started at process startup (see main()), not here
 
 
 @bot.event
@@ -1035,6 +1040,14 @@ The bot captures all server messages for context and posts an automatic summary 
 # Entrypoint
 # ---------------------------------------------------------------------------
 
+async def _async_main():
+    """Start webhook server immediately (for Railway), then run the bot."""
+    if GITHUB_WEBHOOK_SECRET:
+        asyncio.create_task(run_webhook_server())
+        log.info("Webhook server starting on port %s", os.getenv("PORT", "8080"))
+    await bot.start(DISCORD_TOKEN)
+
+
 def main():
     if not DISCORD_TOKEN:
         log.error("DISCORD_TOKEN not set. Check your .env file.")
@@ -1045,7 +1058,12 @@ def main():
 
     init_db()
     log.info("Starting Summary Bot...")
-    bot.run(DISCORD_TOKEN, log_handler=None)
+
+    if GITHUB_WEBHOOK_SECRET:
+        # Start webhook server immediately so Railway gets a response before Discord connects
+        asyncio.run(_async_main())
+    else:
+        bot.run(DISCORD_TOKEN, log_handler=None)
 
 
 if __name__ == "__main__":
