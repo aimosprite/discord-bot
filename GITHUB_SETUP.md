@@ -38,7 +38,7 @@ In your Railway project → **Variables**, add:
 | Variable | Value |
 |----------|-------|
 | `GITHUB_TOKEN` | Your personal access token from Step 1 |
-| `GITHUB_REPO` | `owner/repo` (e.g., `johndoe/discord-bot`) |
+| `GITHUB_REPO` | Comma-separated repos: `aimosprite/aimo,aimosprite/discord-bot` |
 | `GITHUB_WEBHOOK_SECRET` | The secret from Step 2 |
 | `REPO_CONTEXT_FILES` | (Optional) Comma-separated files to include, e.g. `README.md,bot.py,requirements.txt` |
 

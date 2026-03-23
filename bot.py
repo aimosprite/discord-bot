@@ -1,8 +1,8 @@
 """
-Discord Daily Summary Bot — powered by Claude
+Discord Daily Summary Bot — powered by OpenAI
 
 Reads all messages from the day across a Discord server's text channels
-and posts a Claude-generated summary to a designated channel.
+and posts an AI-generated summary to a designated channel.
 
 Usage:
   1. Copy .env.example to .env and fill in your tokens
@@ -20,12 +20,12 @@ import sqlite3
 import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Optional, Union
 
 import aiohttp
 import discord
 from discord.ext import commands, tasks
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -34,11 +34,11 @@ load_dotenv()
 # Configuration
 # ---------------------------------------------------------------------------
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 SUMMARY_CHANNEL_NAME = os.getenv("SUMMARY_CHANNEL", "daily-summary")
 SUMMARY_HOUR = int(os.getenv("SUMMARY_HOUR", "23"))  # 24h format, UTC
 SUMMARY_MINUTE = int(os.getenv("SUMMARY_MINUTE", "55"))
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-opus-4-5-20251101")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.4")
 MAX_TOKENS_PER_CHANNEL = int(os.getenv("MAX_TOKENS_PER_CHANNEL", "8000"))
 IGNORED_CHANNELS = [
     c.strip()
@@ -47,11 +47,13 @@ IGNORED_CHANNELS = [
 ]
 DB_PATH = os.getenv("DB_PATH", "messages.db")
 BACKFILL_DAYS = int(os.getenv("BACKFILL_DAYS", "30"))
-WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search"}
 
 # GitHub repo integration (optional)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "")  # owner/repo
+# Comma-separated: owner/repo1,owner/repo2 (e.g. aimosprite/aimo,aimosprite/discord-bot)
+GITHUB_REPOS = [
+    r.strip() for r in os.getenv("GITHUB_REPO", "").split(",") if r.strip()
+]
 GITHUB_WEBHOOK_SECRET = os.getenv("GITHUB_WEBHOOK_SECRET", "")
 REPO_CONTEXT_FILES = [
     f.strip()
@@ -59,6 +61,7 @@ REPO_CONTEXT_FILES = [
     if f.strip()
 ]
 REPO_CONTEXT_MAX_CHARS = int(os.getenv("REPO_CONTEXT_MAX_CHARS", "40000"))
+INCLUDE_REPO_FOLDER_STRUCTURE = os.getenv("INCLUDE_REPO_FOLDER_STRUCTURE", "true").lower() in ("1", "true", "yes")
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -78,7 +81,7 @@ intents.message_content = True
 intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
-claude = Anthropic(api_key=ANTHROPIC_API_KEY)
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -95,7 +98,7 @@ Formatting (CRITICAL - follow exactly):
 
 
 def _clean_formatting(text: str) -> str:
-    """Clean up common formatting artifacts from Claude responses."""
+    """Clean up common formatting artifacts from model responses."""
     if not text:
         return ""
     text = "\n".join(line.rstrip() for line in text.splitlines())
@@ -137,14 +140,11 @@ def clean_discord_output(text: str) -> str:
 
 
 def _extract_text(response) -> str:
-    """Extract text from a Claude response that may contain tool-use blocks."""
-    parts = []
-    for block in response.content:
-        if hasattr(block, "text"):
-            chunk = block.text.strip()
-            if chunk:
-                parts.append(chunk)
-    return _clean_formatting("\n\n".join(parts)) if parts else ""
+    """Extract text from an OpenAI chat completion response."""
+    msg = response.choices[0].message if response.choices else None
+    if not msg or not msg.content:
+        return ""
+    return _clean_formatting(msg.content.strip())
 
 
 def truncate_text(text: str, max_chars: int) -> str:
@@ -275,12 +275,11 @@ def generate_summary(
     """Call Claude to generate a summary."""
     prompt = build_prompt(channel_messages, date_str, repo_context)
 
-    log.info(f"Sending {len(prompt)} chars to Claude ({CLAUDE_MODEL})...")
+    log.info(f"Sending {len(prompt)} chars to OpenAI ({OPENAI_MODEL})...")
 
-    response = claude.messages.create(
-        model=CLAUDE_MODEL,
+    response = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
         max_tokens=2048,
-        tools=[WEB_SEARCH_TOOL],
         messages=[{"role": "user", "content": prompt}],
     )
 
@@ -606,55 +605,87 @@ _repo_context_fetched_at: Optional[datetime] = None
 REPO_CACHE_TTL_MINUTES = 5
 
 
+async def _fetch_github_contents(owner: str, repo: str, path: str, headers: dict) -> Optional[Union[dict, list]]:
+    """Fetch file or directory contents from GitHub API."""
+    url = f"https://api.github.com/repos/{owner}/{repo}/contents/{path}" if path else f"https://api.github.com/repos/{owner}/{repo}/contents/"
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.json()
+    except Exception as e:
+        log.warning(f"GitHub API error for {owner}/{repo}/{path}: {e}")
+        return None
+
+
+def _format_dir_listing(items: list, indent: str = "") -> str:
+    """Format directory contents as a tree-like listing."""
+    lines = []
+    for item in sorted(items, key=lambda x: (x.get("type", "") != "dir", x.get("name", "").lower())):
+        name = item.get("name", "?")
+        item_type = item.get("type", "file")
+        prefix = "📁 " if item_type == "dir" else "📄 "
+        lines.append(f"{indent}{prefix}{name}")
+    return "\n".join(lines) if lines else "(empty)"
+
+
 async def fetch_repo_context() -> str:
-    """Fetch key repo files from GitHub API. Returns empty string if not configured."""
-    if not GITHUB_TOKEN or not GITHUB_REPO:
+    """Fetch repo files and directory structure from GitHub API. Supports multiple repos."""
+    if not GITHUB_TOKEN or not GITHUB_REPOS:
         return ""
 
     global _repo_context_cache, _repo_context_fetched_at
     now = datetime.now(timezone.utc)
     if _repo_context_fetched_at and (now - _repo_context_fetched_at).total_seconds() < REPO_CACHE_TTL_MINUTES * 60:
-        # Use cache
         if _repo_context_cache:
-            parts = [f"=== {path} ===\n{content}" for path, content in _repo_context_cache.items()]
+            parts = [f"=== {k} ===\n{v}" for k, v in sorted(_repo_context_cache.items())]
             return "\n\n".join(parts)
-        return ""
-
-    owner, repo = GITHUB_REPO.split("/", 1) if "/" in GITHUB_REPO else ("", "")
-    if not owner or not repo:
         return ""
 
     headers = {
         "Accept": "application/vnd.github.v3+json",
         "Authorization": f"Bearer {GITHUB_TOKEN}",
     }
-    parts = []
+    all_parts: list[str] = []
     total_chars = 0
 
-    for rel_path in REPO_CONTEXT_FILES:
+    for repo_spec in GITHUB_REPOS:
         if total_chars >= REPO_CONTEXT_MAX_CHARS:
             break
-        url = f"https://api.github.com/repos/{owner}/{repo}/contents/{rel_path}"
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=headers) as resp:
-                    if resp.status != 200:
-                        continue
-                    data = await resp.json()
+        if "/" not in repo_spec:
+            continue
+        owner, repo = repo_spec.split("/", 1)
+        repo_label = f"{owner}/{repo}"
+
+        # 1. Fetch root directory structure (so bot knows folders/files)
+        if INCLUDE_REPO_FOLDER_STRUCTURE:
+            root_data = await _fetch_github_contents(owner, repo, "", headers)
+            if isinstance(root_data, list):
+                dir_listing = _format_dir_listing(root_data)
+                block = f"=== {repo_label} (directory structure) ===\n{dir_listing}"
+                all_parts.append(block)
+                total_chars += len(block)
+                _repo_context_cache[f"{repo_label}:structure"] = dir_listing
+
+        # 2. Fetch specific files
+        for rel_path in REPO_CONTEXT_FILES:
+            if total_chars >= REPO_CONTEXT_MAX_CHARS:
+                break
+            data = await _fetch_github_contents(owner, repo, rel_path, headers)
             if isinstance(data, dict) and data.get("type") == "file":
                 content_b64 = data.get("content", "")
                 if content_b64:
                     content = base64.b64decode(content_b64).decode("utf-8", errors="replace")
                     if len(content) > 15000:
                         content = content[:15000] + "\n... (truncated)"
-                    parts.append(f"=== {rel_path} ===\n{content}")
-                    total_chars += len(content)
-                    _repo_context_cache[rel_path] = content
-        except Exception as e:
-            log.warning(f"Could not fetch {rel_path} from GitHub: {e}")
+                    block = f"=== {repo_label}/{rel_path} ===\n{content}"
+                    all_parts.append(block)
+                    total_chars += len(block)
+                    _repo_context_cache[f"{repo_label}:{rel_path}"] = content
 
     _repo_context_fetched_at = now
-    return "\n\n".join(parts) if parts else ""
+    return "\n\n".join(all_parts) if all_parts else ""
 
 
 def invalidate_repo_cache():
@@ -933,16 +964,10 @@ When referencing specific messages, include the hyperlink (provided as <https://
 
 {context}"""
 
-        repo_line = "2. Repository codebase — key files from the project repo (provided below).\n3. " if repo_block else "2. "
         prompt = f"""You are a knowledgeable assistant for a project team's Discord server. You have access to:
 
 1. Project context — messages and daily summaries from the team's Discord (provided below if relevant results were found).
-{repo_line}Web search — you MUST use this tool for any question requiring current, real-time, or external information. Do not say "I would need to search" — actually perform the search.
-
-If the question is about current events, people, facts, or anything not covered by the project context, use web search immediately.
-If no project context is provided below, rely on web search and your general knowledge.
-
-If a question has multiple parts—some answerable from project context and some requiring external facts—use BOTH sources. For example: if asked what models were discussed and their release dates, first use project context to identify the models, then use web search to find their release dates.
+2. {"Repository codebase — key files and directory structure from the project repo (provided below). " if repo_block else ""}Use the provided context to answer. If the question is about the repo, code, or project structure, you MUST use the repository context. For questions not covered by the context, use your general knowledge.
 
 {FORMATTING_RULES}
 
@@ -953,10 +978,9 @@ Question: {question}
 Answer concisely."""
 
         log.info(f"!query: {question} ({len(prompt)} chars)")
-        response = claude.messages.create(
-            model=CLAUDE_MODEL,
+        response = openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
             max_tokens=1024,
-            tools=[WEB_SEARCH_TOOL],
             messages=[{"role": "user", "content": prompt}],
         )
         answer = _extract_text(response)
@@ -1012,10 +1036,9 @@ When referencing specific messages or conversations, always include the message 
 Write the project overview now."""
 
         log.info("Generating total project summary...")
-        response = claude.messages.create(
-            model=CLAUDE_MODEL,
+        response = openai_client.chat.completions.create(
+            model=OPENAI_MODEL,
             max_tokens=2048,
-            tools=[WEB_SEARCH_TOOL],
             messages=[{"role": "user", "content": prompt}],
         )
         overview = _extract_text(response)
@@ -1061,8 +1084,8 @@ def main():
     if not DISCORD_TOKEN:
         log.error("DISCORD_TOKEN not set. Check your .env file.")
         return
-    if not ANTHROPIC_API_KEY:
-        log.error("ANTHROPIC_API_KEY not set. Check your .env file.")
+    if not OPENAI_API_KEY:
+        log.error("OPENAI_API_KEY not set. Check your .env file.")
         return
 
     init_db()

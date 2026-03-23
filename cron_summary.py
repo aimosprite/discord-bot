@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import discord
-from anthropic import Anthropic
+from openai import OpenAI
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -33,9 +33,9 @@ load_dotenv()
 # Configuration (same as bot.py)
 # ---------------------------------------------------------------------------
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
-ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 SUMMARY_CHANNEL_NAME = os.getenv("SUMMARY_CHANNEL", "daily-summary")
-CLAUDE_MODEL = os.getenv("CLAUDE_MODEL", "claude-sonnet-4-5-20250929")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-5.4")
 MAX_TOKENS_PER_CHANNEL = int(os.getenv("MAX_TOKENS_PER_CHANNEL", "8000"))
 IGNORED_CHANNELS = [
     c.strip()
@@ -60,7 +60,7 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 client = discord.Client(intents=intents)
-claude = Anthropic(api_key=ANTHROPIC_API_KEY)
+openai_client = OpenAI(api_key=OPENAI_API_KEY)
 
 # ---------------------------------------------------------------------------
 # Reuse the same helpers from bot.py
@@ -146,13 +146,13 @@ Here are today's messages:
 
 def generate_summary(channel_messages, date_str):
     prompt = build_prompt(channel_messages, date_str)
-    log.info(f"Sending {len(prompt)} chars to Claude ({CLAUDE_MODEL})...")
-    response = claude.messages.create(
-        model=CLAUDE_MODEL,
+    log.info(f"Sending {len(prompt)} chars to OpenAI ({OPENAI_MODEL})...")
+    response = openai_client.chat.completions.create(
+        model=OPENAI_MODEL,
         max_tokens=2048,
         messages=[{"role": "user", "content": prompt}],
     )
-    return response.content[0].text
+    return response.choices[0].message.content
 
 
 async def split_and_send(channel, content):
@@ -237,8 +237,8 @@ def main():
     if not DISCORD_TOKEN:
         log.error("DISCORD_TOKEN not set. Check your .env file.")
         sys.exit(1)
-    if not ANTHROPIC_API_KEY:
-        log.error("ANTHROPIC_API_KEY not set. Check your .env file.")
+    if not OPENAI_API_KEY:
+        log.error("OPENAI_API_KEY not set. Check your .env file.")
         sys.exit(1)
 
     client.run(DISCORD_TOKEN, log_handler=None)
