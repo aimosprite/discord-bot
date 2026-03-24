@@ -279,7 +279,7 @@ def generate_summary(
 
     response = openai_client.chat.completions.create(
         model=OPENAI_MODEL,
-        max_tokens=2048,
+        max_completion_tokens=2048,
         messages=[{"role": "user", "content": prompt}],
     )
 
@@ -980,7 +980,7 @@ Answer concisely."""
         log.info(f"!query: {question} ({len(prompt)} chars)")
         response = openai_client.chat.completions.create(
             model=OPENAI_MODEL,
-            max_tokens=1024,
+            max_completion_tokens=1024,
             messages=[{"role": "user", "content": prompt}],
         )
         answer = _extract_text(response)
@@ -1038,7 +1038,7 @@ Write the project overview now."""
         log.info("Generating total project summary...")
         response = openai_client.chat.completions.create(
             model=OPENAI_MODEL,
-            max_tokens=2048,
+            max_completion_tokens=2048,
             messages=[{"role": "user", "content": prompt}],
         )
         overview = _extract_text(response)

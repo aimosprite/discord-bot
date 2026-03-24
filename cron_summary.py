@@ -149,7 +149,7 @@ def generate_summary(channel_messages, date_str):
     log.info(f"Sending {len(prompt)} chars to OpenAI ({OPENAI_MODEL})...")
     response = openai_client.chat.completions.create(
         model=OPENAI_MODEL,
-        max_tokens=2048,
+        max_completion_tokens=2048,
         messages=[{"role": "user", "content": prompt}],
     )
     return response.choices[0].message.content
